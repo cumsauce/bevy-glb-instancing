@@ -1,0 +1,16 @@
+[package]
+name = "pronie"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d",
+    "png",
+    "jpeg",
+    "pbr_anisotropy_texture",
+    "pbr_multi_layer_material_textures",
+    "pbr_specular_textures",
+    "pbr_transmission_textures",
+] }

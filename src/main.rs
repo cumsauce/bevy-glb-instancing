@@ -1,17 +1,22 @@
+mod instancing;
+
 use bevy::{
     asset::{AssetPath, LoadState, RecursiveDependencyLoadState, embedded_asset},
-    camera::{primitives::Aabb, visibility::VisibilitySystems},
+    camera::primitives::Aabb,
+    ecs::system::SystemParam,
     gltf::{Gltf, GltfLoaderSettings},
     material::OpaqueRendererMethod,
-    math::Vec3A,
-    mesh::MeshTag,
-    pbr::{ExtendedMaterial, MaterialExtension},
+    math::{Affine3A, Vec3A},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
     prelude::*,
-    render::{render_resource::AsBindGroup, storage::ShaderBuffer},
+    render::{
+        render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError},
+        storage::ShaderBuffer,
+    },
     shader::ShaderRef,
-    transform::TransformSystems,
-    world_serialization::WorldInstanceReady,
 };
+use instancing::{InstancedModel, InstancedPrimitive, InstancingPlugin};
 use std::{collections::HashMap, path::PathBuf};
 
 const GRID_WIDTH: usize = 3;
@@ -22,13 +27,36 @@ type InstanceMaterial = ExtendedMaterial<StandardMaterial, InstanceExtension>;
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 struct InstanceExtension {
-    #[storage(100, read_only, visibility(fragment))]
+    #[storage(100, read_only, visibility(vertex, fragment))]
     instances: Handle<ShaderBuffer>,
 }
 
 impl MaterialExtension for InstanceExtension {
+    fn vertex_shader() -> ShaderRef {
+        SHADER.into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         SHADER.into()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        // This renderer uses the imported static geometry and one node transform per draw.
+        descriptor.layout[2] = pipeline.mesh_pipeline.mesh_layouts.model_only.clone();
+        Ok(())
     }
 }
 
@@ -36,26 +64,13 @@ impl MaterialExtension for InstanceExtension {
 struct ModelPath(PathBuf);
 
 #[derive(Resource)]
-enum ModelLoad {
-    Loading(Handle<Gltf>),
-    Measuring {
-        scene: Handle<WorldAsset>,
-        root: Entity,
-    },
-    Ready,
-}
+struct ModelLoad(Handle<Gltf>);
 
-#[derive(Component)]
-struct ModelInstance(u32);
-
-#[derive(Component)]
-struct ScenePrepared;
-
-#[derive(Resource)]
-struct Instances {
-    transforms: Vec<Transform>,
-    buffer: Handle<ShaderBuffer>,
-    materials: HashMap<AssetId<StandardMaterial>, Handle<InstanceMaterial>>,
+#[derive(SystemParam)]
+struct GltfAssets<'w> {
+    models: Res<'w, Assets<Gltf>>,
+    scenes: Res<'w, Assets<WorldAsset>>,
+    materials: Res<'w, Assets<StandardMaterial>>,
 }
 
 fn main() -> AppExit {
@@ -86,30 +101,21 @@ fn main() -> AppExit {
     }));
     embedded_asset!(app, "instances.wesl");
 
-    app.add_plugins(MaterialPlugin::<InstanceMaterial>::default())
-        .insert_resource(ModelPath(filename))
-        .insert_resource(GlobalAmbientLight {
-            brightness: 250.0,
-            ..default()
-        })
-        .add_systems(Startup, setup)
-        .add_systems(Update, load_model)
-        .add_systems(
-            PostUpdate,
-            lay_out_grid
-                .after(TransformSystems::Propagate)
-                .after(VisibilitySystems::CalculateBounds),
-        )
-        .add_observer(prepare_scene)
-        .run()
+    app.add_plugins((
+        MaterialPlugin::<InstanceMaterial>::default(),
+        InstancingPlugin,
+    ))
+    .insert_resource(ModelPath(filename))
+    .insert_resource(GlobalAmbientLight {
+        brightness: 250.0,
+        ..default()
+    })
+    .add_systems(Startup, setup)
+    .add_systems(Update, load_model.run_if(resource_exists::<ModelLoad>))
+    .run()
 }
 
-fn setup(
-    mut commands: Commands,
-    assets: Res<AssetServer>,
-    model: Res<ModelPath>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
-) {
+fn setup(mut commands: Commands, assets: Res<AssetServer>, model: Res<ModelPath>) {
     let glb = assets
         .load_builder()
         .with_settings(|settings: &mut GltfLoaderSettings| {
@@ -117,30 +123,7 @@ fn setup(
             settings.load_lights = false;
         })
         .load(AssetPath::from(model.0.clone()));
-    commands.insert_resource(ModelLoad::Loading(glb));
-
-    let mut transforms = Vec::with_capacity(GRID_WIDTH * GRID_WIDTH);
-    let mut shader_data = Vec::with_capacity(transforms.capacity());
-    for i in 0..GRID_WIDTH * GRID_WIDTH {
-        let column = (i % GRID_WIDTH) as f32 - 1.0;
-        let row = (i / GRID_WIDTH) as f32 - 1.0;
-        let rotation =
-            Quat::from_rotation_y(column * 0.65 + row * 0.25) * Quat::from_rotation_x(row * 0.35);
-        transforms.push(
-            Transform::from_xyz(column * GRID_SPACING, row * GRID_SPACING, 0.0)
-                .with_rotation(rotation),
-        );
-
-        // Two consecutive vec4 values match InstanceData in the fragment shader.
-        let [x, y, z, w] = rotation.to_array();
-        let tint = LinearRgba::WHITE.to_f32_array();
-        shader_data.push([x, y, z, w, tint[0], tint[1], tint[2], tint[3]]);
-    }
-    commands.insert_resource(Instances {
-        transforms,
-        buffer: buffers.add(ShaderBuffer::from(shader_data)),
-        materials: HashMap::new(),
-    });
+    commands.insert_resource(ModelLoad(glb));
 
     commands.spawn((
         Camera3d::default(),
@@ -158,14 +141,13 @@ fn setup(
 fn load_model(
     mut commands: Commands,
     assets: Res<AssetServer>,
-    gltfs: Res<Assets<Gltf>>,
-    mut load: ResMut<ModelLoad>,
+    gltf_assets: GltfAssets,
+    mut materials: ResMut<Assets<InstanceMaterial>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    load: Res<ModelLoad>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let ModelLoad::Loading(handle) = &*load else {
-        return;
-    };
-    match assets.get_load_states(handle.id()) {
+    match assets.get_load_states(load.0.id()) {
         Some((LoadState::Failed(error), _, _))
         | Some((_, _, RecursiveDependencyLoadState::Failed(error))) => {
             error!("Could not load GLB: {error}");
@@ -175,135 +157,133 @@ fn load_model(
         Some((LoadState::Loaded, _, RecursiveDependencyLoadState::Loaded)) => {}
         _ => return,
     }
-    let Some(gltf) = gltfs.get(handle) else {
+
+    let Some(gltf) = gltf_assets.models.get(&load.0) else {
         return;
     };
-    let Some(scene) = gltf.default_scene.as_ref().or_else(|| gltf.scenes.first()) else {
+    let Some(scene) = gltf
+        .default_scene
+        .as_ref()
+        .or_else(|| gltf.scenes.first())
+        .and_then(|scene| gltf_assets.scenes.get(scene))
+    else {
         error!("The GLB contains no scene.");
         exit.write(AppExit::error());
         return;
     };
 
-    // Measure the first copy at its imported size before placing the grid.
-    let root = commands
-        .spawn((
-            WorldAssetRoot(scene.clone()),
-            ModelInstance(0),
-            Visibility::Hidden,
-            Transform::IDENTITY,
-        ))
-        .id();
-    *load = ModelLoad::Measuring {
-        scene: scene.clone(),
-        root,
-    };
-}
+    // Read the scene asset directly. Its nodes never need to enter the app world.
+    let nodes: Vec<_> = scene
+        .world
+        .iter_entities()
+        .filter_map(|entity| {
+            let material_id = entity.get::<MeshMaterial3d<StandardMaterial>>()?.id();
+            let material = gltf_assets.materials.get(material_id)?;
+            Some((
+                entity.get::<Mesh3d>()?,
+                (material_id, material),
+                entity.get::<Aabb>()?,
+                scene_transform(&scene.world, entity.id()),
+            ))
+        })
+        .collect();
 
-fn prepare_scene(
-    ready: On<WorldInstanceReady>,
-    mut commands: Commands,
-    roots: Query<&ModelInstance>,
-    children: Query<&Children>,
-    primitives: Query<&MeshMaterial3d<StandardMaterial>, With<Mesh3d>>,
-    source_materials: Res<Assets<StandardMaterial>>,
-    mut materials: ResMut<Assets<InstanceMaterial>>,
-    mut instances: ResMut<Instances>,
-) {
-    let Ok(instance) = roots.get(ready.entity) else {
-        return;
-    };
-    let buffer = instances.buffer.clone();
-
-    for entity in children.iter_descendants(ready.entity) {
-        let Ok(source) = primitives.get(entity) else {
-            continue;
-        };
-        let Some(base) = source_materials.get(source.id()) else {
-            continue;
-        };
-        let material = instances
-            .materials
-            .entry(source.id())
-            .or_insert_with(|| {
-                let mut base = base.clone();
-                base.opaque_render_method = OpaqueRendererMethod::Forward;
-                materials.add(InstanceMaterial {
-                    base,
-                    extension: InstanceExtension {
-                        instances: buffer.clone(),
-                    },
-                })
-            })
-            .clone();
-
-        commands
-            .entity(entity)
-            .remove::<MeshMaterial3d<StandardMaterial>>()
-            .insert((MeshMaterial3d(material), MeshTag::new(instance.0)));
-    }
-
-    commands.entity(ready.entity).insert(ScenePrepared);
-}
-
-fn lay_out_grid(
-    mut commands: Commands,
-    mut load: ResMut<ModelLoad>,
-    instances: Res<Instances>,
-    prepared: Query<(), With<ScenePrepared>>,
-    children: Query<&Children>,
-    primitives: Query<(&Aabb, &GlobalTransform), With<Mesh3d>>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let ModelLoad::Measuring { scene, root } = &*load else {
-        return;
-    };
-    if !prepared.contains(*root) {
-        return;
-    }
-
-    let corners = children
-        .iter_descendants(*root)
-        .filter_map(|entity| primitives.get(entity).ok())
-        .flat_map(|(bounds, transform)| {
-            (0..8).map(move |corner| {
-                let signs = Vec3A::new(
-                    if corner & 1 == 0 { -1.0 } else { 1.0 },
-                    if corner & 2 == 0 { -1.0 } else { 1.0 },
-                    if corner & 4 == 0 { -1.0 } else { 1.0 },
-                );
-                transform.transform_point(Vec3::from(bounds.center + bounds.half_extents * signs))
-            })
-        });
+    let corners = nodes.iter().flat_map(|(_, _, bounds, transform)| {
+        (0..8).map(move |corner| {
+            let signs = Vec3A::new(
+                if corner & 1 == 0 { -1.0 } else { 1.0 },
+                if corner & 2 == 0 { -1.0 } else { 1.0 },
+                if corner & 4 == 0 { -1.0 } else { 1.0 },
+            );
+            transform.transform_point3(Vec3::from(bounds.center + bounds.half_extents * signs))
+        })
+    });
     let Some(bounds) = Aabb::enclosing(corners) else {
         error!("The GLB scene contains no renderable mesh bounds.");
         exit.write(AppExit::error());
         return;
     };
 
-    let center = Vec3::from(bounds.center);
     let radius = bounds.half_extents.length();
     let scale = if radius > 0.0 { 0.95 / radius } else { 1.0 };
-    for (index, pose) in instances.transforms.iter().enumerate() {
-        // Rotate each copy around the center of the imported scene.
-        let transform = pose
-            .with_scale(Vec3::splat(scale))
-            .with_translation(pose.translation - pose.rotation * (center * scale));
-        if index == 0 {
-            commands
-                .entity(*root)
-                .insert((transform, Visibility::Inherited));
-        } else {
-            commands.spawn((
-                WorldAssetRoot(scene.clone()),
-                ModelInstance(index as u32),
+    let fit = Affine3A::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        Quat::IDENTITY,
+        -Vec3::from(bounds.center) * scale,
+    );
+    let instance_data = grid_instances();
+    let instance_count = instance_data.len() as u32;
+    let instance_buffer = buffers.add(ShaderBuffer::from(instance_data));
+    let mut material_handles = HashMap::new();
+    let primitives: Vec<_> = nodes
+        .into_iter()
+        .map(|(mesh, (material_id, base), bounds, transform)| {
+            let material = material_handles
+                .entry(material_id)
+                .or_insert_with(|| {
+                    let mut base = base.clone();
+                    base.opaque_render_method = OpaqueRendererMethod::Forward;
+                    materials.add(InstanceMaterial {
+                        base,
+                        extension: InstanceExtension {
+                            instances: instance_buffer.clone(),
+                        },
+                    })
+                })
+                .clone();
+            let transform = fit * transform;
+            InstancedPrimitive {
+                mesh: mesh.0.clone(),
+                material,
                 transform,
-            ));
+                center: transform.transform_point3(bounds.center.into()),
+            }
+        })
+        .collect();
+    info!(
+        "Loaded {} GLB primitives for {instance_count} instances on one entity",
+        primitives.len()
+    );
+    commands.spawn((
+        Name::new("Instanced GLB"),
+        InstancedModel {
+            primitives: primitives.into(),
+            instance_count,
+        },
+    ));
+    commands.remove_resource::<ModelLoad>();
+}
+
+fn scene_transform(world: &World, mut entity: Entity) -> Affine3A {
+    let mut transform = Affine3A::IDENTITY;
+    loop {
+        let node = world.entity(entity);
+        if let Some(local) = node.get::<Transform>() {
+            transform = local.compute_affine() * transform;
+        }
+        let Some(parent) = node.get::<ChildOf>() else {
+            return transform;
+        };
+        entity = parent.parent();
+    }
+}
+
+fn grid_instances() -> Vec<[Vec4; 3]> {
+    let mut instances = Vec::with_capacity(GRID_WIDTH * GRID_WIDTH);
+    let middle = (GRID_WIDTH - 1) as f32 * 0.5;
+    for row in 0..GRID_WIDTH {
+        for column in 0..GRID_WIDTH {
+            let column = column as f32 - middle;
+            let row = row as f32 - middle;
+            let rotation = Quat::from_rotation_y(column * 0.65 + row * 0.25)
+                * Quat::from_rotation_x(row * 0.35);
+            // Match InstanceData's translation, rotation, and tint fields in the shader.
+            instances.push([
+                Vec4::new(column * GRID_SPACING, row * GRID_SPACING, 0.0, 0.0),
+                Vec4::from_array(rotation.to_array()),
+                Vec4::from_array(LinearRgba::WHITE.to_f32_array()),
+            ]);
         }
     }
-
-    info!(
-        "Loaded GLB and placed {} instances",
-        instances.transforms.len()
-    );
-    *load = ModelLoad::Ready;
+    instances
 }
